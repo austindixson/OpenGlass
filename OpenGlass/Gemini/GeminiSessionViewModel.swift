@@ -22,6 +22,7 @@ class GeminiSessionViewModel: ObservableObject {
 
     let modeRouter = ModeRouter()
     private let geminiService = GeminiLiveService()
+    private let hermesService = HermesService()
     let openClawBridge = OpenClawBridge()
     private var toolCallRouter: ToolCallRouter?
     private let audioManager = AudioManager()
@@ -52,6 +53,12 @@ class GeminiSessionViewModel: ObservableObject {
 
     func startSession() async {
         guard !isGeminiActive else { return }
+
+        // Route to Hermes if configured
+        if OpenGlassConfig.aiBackend == .hermes {
+            await startHermesSession()
+            return
+        }
 
         guard OpenGlassConfig.isConfigured else {
             errorMessage = "Gemini API key not configured. See Secrets.example.swift."
@@ -250,7 +257,113 @@ class GeminiSessionViewModel: ObservableObject {
         activeCamera.start()
     }
 
+    // MARK: - Hermes Session
+
+    func startHermesSession() async {
+        guard OpenGlassConfig.isHermesConfigured else {
+            errorMessage = "Hermes host not configured. Set hermesHost in Secrets.swift."
+            return
+        }
+
+        isGeminiActive = true
+
+        // Wire Hermes callbacks
+        hermesService.onOutputTranscription = { [weak self] text in
+            guard let self else { return }
+            Task { @MainActor in
+                self.aiTranscript = text
+            }
+        }
+
+        hermesService.onTurnComplete = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in
+                self.isModelSpeaking = false
+            }
+        }
+
+        hermesService.onDisconnected = { [weak self] reason in
+            guard let self else { return }
+            Task { @MainActor in
+                self.stopHermesSession()
+                if let reason {
+                    self.errorMessage = "Hermes: \(reason)"
+                }
+            }
+        }
+
+        // State observation
+        stateObservation = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard !Task.isCancelled else { break }
+                self.connectionState = self.hermesService.connectionState
+                self.isModelSpeaking = self.hermesService.isModelSpeaking
+                self.reconnecting = self.hermesService.reconnecting
+            }
+        }
+
+        // Wire frame throttler to Hermes vision
+        frameThrottler.reset()
+        frameThrottler.onThrottledFrame = { [weak self] image in
+            guard let self else { return }
+            self.hermesService.sendVideoFrame(image: image)
+
+            // QR detection
+            let codes = self.qrDetector.scan(image)
+            Task { @MainActor in
+                self.detectedQRCodes = codes
+            }
+        }
+
+        // Wire active camera
+        let activeCamera: CameraSource = streamingMode == .iPhone ? iPhoneCamera : glassesCamera
+        activeCamera.onFrameCaptured = { [weak self] image in
+            Task { @MainActor in
+                self?.latestFrame = image
+            }
+            self?.frameThrottler.submit(image)
+        }
+
+        // Connect to Hermes
+        let connected = await hermesService.connect()
+        if !connected {
+            errorMessage = "Cannot reach Hermes at \(OpenGlassConfig.hermesHost)"
+            hermesService.disconnect()
+            stateObservation?.cancel()
+            stateObservation = nil
+            isGeminiActive = false
+            connectionState = .disconnected
+            return
+        }
+
+        // Start camera (audio not needed for vision-only MVP)
+        activeCamera.start()
+    }
+
+    func stopHermesSession() {
+        hermesService.disconnect()
+        iPhoneCamera.stop()
+        glassesCamera.stop()
+        stateObservation?.cancel()
+        stateObservation = nil
+        isGeminiActive = false
+        connectionState = .disconnected
+        isModelSpeaking = false
+        userTranscript = ""
+        aiTranscript = ""
+        toolCallStatus = .idle
+        latestFrame = nil
+        detectedQRCodes = []
+    }
+
     func stopSession() {
+        if OpenGlassConfig.aiBackend == .hermes {
+            stopHermesSession()
+            return
+        }
+
         toolCallRouter?.cancelAll()
         toolCallRouter = nil
         audioManager.stopCapture()
